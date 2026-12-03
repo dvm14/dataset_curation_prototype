@@ -103,7 +103,9 @@ planned_moments lists points specific participants will bring up during
 the meeting. Make each consistent with its owner's brief, as their own
 knowledge or intention, without saying when to raise it. Don't give those
 points to anyone else, and don't hint at how planned moments relate to
-each other.
+each other. A moment with "once": true is made a single time, at its
+turn: the owner's brief may hold their background and priorities, but not
+the point itself as something to raise.
 """
 
 HIDDEN_PIECES_NOTE = """
@@ -188,7 +190,8 @@ Return JSON:
         # connected the two the moment the other came up.
         hidden = beat_plan.planted_ids(planned) | {b["id"] for b in planned if b["linked"]}
         setup["planned_moments"] = [
-            {"owner": b["owner"], "window": b["window"], "says": b["says"]}
+            {"owner": b["owner"], "window": b["window"], "says": b["says"],
+             "once": b.get("once", False)}
             for b in planned if b["id"] not in hidden
         ]
         prompt += PLANNED_MOMENTS_NOTE
@@ -222,7 +225,7 @@ Return JSON:
     # The owner of a planned point knows it as their own, whatever the
     # planner wrote.
     for b in planned:
-        if b["id"] not in hidden:
+        if b["id"] not in hidden and not b.get("once"):
             briefs[b["owner"]] += "\n\nPoints you plan to raise in this meeting:\n- " + b["says"]
 
     return shared_context, briefs, parse_facts(result.get("required_facts"), casting.speakers)
@@ -429,14 +432,15 @@ HARD_STOP_CLOSING = "someone has to leave now"
 
 
 def close_meeting(speakers, content, shared_context, briefs,
-                  ami_style_notes, transcript, terms):
+                  ami_style_notes, transcript, terms, rules=lambda name: ()):
     """
     Turn-taking only decides when the talking stops, so without this the
     transcript ended on whatever substantive turn came last. The person
     who opened the meeting closes it (or, if they just spoke, whoever
     has spoken most besides the last speaker), then one or two others
     say goodbye. Closing turns don't count toward MAX_TURNS. A closing
-    turn that leaks is dropped rather than retried.
+    turn that leaks is dropped rather than retried. rules(name): the
+    must-not conditions for that speaker's turn.
     """
     by_name = {speaker.name: speaker for speaker in speakers}
     last = transcript[-1].speaker
@@ -453,7 +457,7 @@ def close_meeting(speakers, content, shared_context, briefs,
             by_name[name], content, shared_context, briefs[name],
             ami_style_notes, transcript + closing, intent, extra_note=note,
         )
-        if check_seed_leak(content, transcript + closing, text, terms)[0]:
+        if check_seed_leak(content, transcript + closing, text, terms, rules(name))[0]:
             return False
         closing.append(Turn(speaker=name, text=text))
         return True
@@ -929,12 +933,16 @@ def run(
             name = beat["owner"]
             bids[name]["intent"] = "respond"
         keep = beat_plan.leak_conditions(plan, conditions, done | ({beat["id"]} if beat else set()))
+        keep_for = lambda who: keep + beat_plan.once_conditions(plan, who, done, beat if who == name else None)
 
         speaker = by_name[name]
         intent = bids[name]["intent"]
         if intent == "pass" or (name == forced and intent == "brief"):
             intent = "respond"
         word_limit = floor.turn_limit(roles, name, transcript)
+        hold, short = beat_plan.once_note(plan, name, done, beat)
+        if short and not word_limit:
+            word_limit = floor.SHORT_TURN_WORDS
 
         # Only terminology tasks cut the interrupted turn (never through the
         # term). Elsewhere a cut could drop a fact the task depends on.
@@ -957,7 +965,7 @@ def run(
                         if recent else ""
                     ),
                 )
-                if not check_seed_leak(content, transcript, reaction, terms, keep)[0]:
+                if not check_seed_leak(content, transcript, reaction, terms, keep_for(reactor))[0]:
                     transcript.append(Turn(speaker=reactor, text=reaction))
                     reactions.append(reaction)
                     just_reacted.add(reactor)
@@ -968,6 +976,8 @@ def run(
             nudge = (TERM_VOCAB_NOTE + "\n" + nudge).strip()
         if items and turn_index >= NUDGE_AFTER:
             nudge = (nudge + "\n" + floor.items_hold_note(items)).strip()
+        if hold:
+            nudge = (nudge + "\n" + hold).strip()
         if beat:
             nudge = (nudge + "\n" + beat_plan.beat_note(beat)).strip()
         else:
@@ -996,7 +1006,7 @@ def run(
                 conveyed, gap = beat_plan.check_beat(beat, format_history(transcript[-4:]), text)
 
         for attempt in range(LEAK_RETRIES + 1):
-            leaked, reason = check_seed_leak(content, transcript, text, terms, keep)
+            leaked, reason = check_seed_leak(content, transcript, text, terms, keep_for(name))
             if not leaked:
                 break
             if attempt == LEAK_RETRIES:
@@ -1009,7 +1019,12 @@ def run(
                 extra_note=(
                     "Stay within your own brief and perspective. Do not invent "
                     "facts or resolve matters you do not have evidence for. "
-                    "Produce a different natural contribution.\n" + nudge
+                    "Produce a different natural contribution.\n"
+                    # Without the reason, retries repeated the same move
+                    # (3 Dec: about 25 regenerations, nearly all kept).
+                    + (f"Your last version of this turn can't be used: {reason} "
+                       "Write a turn that doesn't do that.\n" if reason else "")
+                    + nudge
                 ).strip(),
                 word_limit=word_limit,
             )
@@ -1048,6 +1063,8 @@ def run(
         transcript = close_meeting(
             speakers, content, shared_context, private_briefs,
             ami_style_notes, transcript, terms,
+            # A goodbye from the objector must not sign off on the decision.
+            rules=lambda who: beat_plan.once_conditions(plan, who, done),
         )
 
     if involved:

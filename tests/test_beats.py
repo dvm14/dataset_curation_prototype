@@ -4,6 +4,7 @@ scheduling. No API calls.
 
     python tests/test_beats.py
 """
+import json
 import os
 import random
 import sys
@@ -148,6 +149,66 @@ def test_later_piece_repeating_earlier_values_is_caught():
           {"id": "b2", "linked": ["b1"], "says": "Daytime workers waking at 6:00 AM in winter."},
           {"id": "b3", "linked": ["b1"], "says": "Winter baseline, saliva at 8:00 PM each wave."}]
     assert beats.repeats(bs) == ["b3 -> b1"]
+
+
+def test_once_rules_by_owner_and_timing():
+    bs = beats.parse_beats([
+        {"id": "a", "owner": "Lee", "window": "early", "says": "Use dataset X."},
+        {"id": "b", "owner": "Ruiz", "window": "middle", "says": "Objects: X misses Y.", "once": True},
+    ], CAST)
+    assert bs[1]["once"] and not bs[0]["once"]
+    before = beats.once_conditions(bs, "Dr. Ana Ruiz", set())
+    assert len(before) == 1 and "will make this point later" in before[0]
+    assert beats.once_conditions(bs, "Dr. Ana Ruiz", set(), current=bs[1]) == []   # the objection turn itself
+    after = beats.once_conditions(bs, "Dr. Ana Ruiz", {"b2"})
+    assert "already made this point once" in after[0] and "endorse" in after[0]
+    assert beats.once_conditions(bs, "Dr. Grace Lee", {"b2"}) == []
+    assert "one time" in beats.beat_note(bs[1]) and "one time" not in beats.beat_note(bs[0])
+
+
+def test_methods_03_design_terms_in_later_pieces():
+    """23 Nov methods_03 failures: "compares respondents ... adjusting for age",
+    "will determine whether imaging causes ..."."""
+    bs = [{"id": "b1", "linked": [], "says": "Does the clinic improve HbA1c? Does it cause fewer ED visits?"},
+          {"id": "b2", "linked": ["b1"], "says": "One online survey in October; cheap and quick to run."},
+          {"id": "b3", "linked": ["b1"], "says": "Compare score-guided vs usual outreach, adjusting for age."},
+          {"id": "b4", "linked": ["b1"], "says": "The survey will determine whether imaging causes the choice."}]
+    assert beats.design_terms(bs) == ["b3: Compare", "b4: determine"]     # b1 may state the causal aim
+    assert "design terms" in beats.TASK_BEAT_RULES["methods_03"]
+
+
+def test_methods_03_rules_go_to_the_planner_and_trigger_one_replan():
+    replies = [
+        {"beats": [{"id": "b1", "owner": "Lee", "window": "early", "says": "Does X reduce ED visits?"},
+                   {"id": "b2", "owner": "Ruiz", "window": "late", "linked": ["b1"],
+                    "says": "Survey will determine the effect."}], "conditions": []},
+        {"beats": [{"id": "b1", "owner": "Lee", "window": "early", "says": "Does X reduce ED visits?"},
+                   {"id": "b2", "owner": "Ruiz", "window": "late", "linked": ["b1"],
+                    "says": "One staff survey in May; cheap and fast."}], "conditions": []}]
+    prompts, real = [], beats.call_llm_json
+    def fake(system, user, **k):
+        prompts.append((system, json.loads(user)))
+        return replies[len(prompts) - 1]
+    beats.call_llm_json = fake
+    try:
+        content = S(seed=S(task_id="methods_03", benchmark_task="t", explicit_instruction="i", ground_truth={}))
+        got, _ = beats.write_beats(content, CAST)
+    finally:
+        beats.call_llm_json = real
+    assert len(prompts) == 2 and "design terms" in prompts[0][0]
+    assert "b2: determine" in prompts[1][1]["fix"]
+    assert got[1]["says"] == "One staff survey in May; cheap and fast."
+
+
+def test_once_note_before_and_after_the_point():
+    bs = beats.parse_beats([
+        {"id": "a", "owner": "Ruiz", "window": "middle", "says": "Objects: X misses Y.", "once": True}], CAST)
+    note, short = beats.once_note(bs, "Dr. Ana Ruiz", set())
+    assert "Hold this point" in note and not short
+    assert beats.once_note(bs, "Dr. Ana Ruiz", set(), current=bs[0]) == ("", False)
+    note, short = beats.once_note(bs, "Dr. Ana Ruiz", {"b1"})
+    assert "said your piece" in note and short
+    assert beats.once_note(bs, "Dr. Grace Lee", {"b1"}) == ("", False)
 
 
 if __name__ == "__main__":

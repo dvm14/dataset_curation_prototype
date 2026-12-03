@@ -37,8 +37,10 @@ class FakeLLM:
     """Answers each prompt type with minimal valid JSON and counts calls."""
 
     def __init__(self, term_task, malformed_leak_every=0, extra_cast=0, planner_quirk=None,
-                 truth=None):
+                 truth=None, beats_reply=None):
         self.term_task = term_task
+        self.beats_reply = beats_reply
+        self.must_not = []      # must_not_happen of every leak check
         self.truth = truth
         self.planner_quirk = planner_quirk
         self.extra_cast = extra_cast
@@ -100,6 +102,8 @@ class FakeLLM:
         if "You plan the few key moments" in system:
             self.calls["beats"] += 1
             names = [c["name"] for c in json.loads(body)["cast"]]
+            if self.beats_reply:
+                return self.beats_reply(names)
             return {"beats": [
                 {"id": "b1", "owner": names[0], "window": "early", "says": "Approval is expected March 1, 2027."},
                 {"id": "b2", "owner": names[0], "window": "late", "says": "Interviews start February 1, 2027.",
@@ -152,6 +156,7 @@ class FakeLLM:
         if system.startswith(agent3_prompt.LEAK_CHECK_PROMPT):
             self.calls["leak"] += 1
             self.leak_chars.append(len(body))
+            self.must_not.append(json.loads(body).get("must_not_happen", []))
             if self.malformed_leak_every and self.calls["leak"] % self.malformed_leak_every == 0:
                 return {"leaked": "maybe"}  # malformed on purpose
             return {"leaked": False, "reason": "fine"}
@@ -352,6 +357,46 @@ def test_combined_action_item_list_is_read_for_coordination_05_only():
     assert assigned == [{"item": "Draft the plot plan.", "owner": "Mira", "date": "28 March 2027"}]
     assert [i["item"] for i in unassigned] == ["Meet the community reps."]
     assert floor.action_items(NS(seed=NS(task_id="coordination_01", ground_truth=truth))) is None
+
+
+def test_once_beat_stays_out_of_brief_and_owner_is_held_to_it():
+    """disagreement_02, 23 Nov: the objector objected early (from their brief)
+    and later called the chosen dataset "the primary dataset"."""
+    def reply(names):
+        return {"beats": [
+            {"id": "b1", "owner": names[0], "window": "early", "says": "Recommends the 2022-25 counts."},
+            {"id": "b2", "owner": names[1], "window": "middle", "says": "Objects: counts miss residue effects.",
+             "once": True},
+            {"id": "b3", "owner": names[0], "window": "late", "says": "The group adopts the counts."}],
+            "conditions": ["the decision is not unanimous"]}
+    result, fake = run_task("disagreement_02", beats_reply=reply)
+    objection = next(b for b in result.beats if b.get("once"))
+    owner = objection["owner"]
+    moments = {m["says"]: m for m in fake.planner_setup["planned_moments"]}
+    assert moments[objection["says"]]["once"] is True
+    rules = [r for checks in fake.must_not for r in checks if r.startswith(f"This turn is by {owner}")]
+    assert any("will make this point later" in r for r in rules)
+    assert any("already made this point once" in r for r in rules)
+    # never applied to anyone else's turns
+    assert not any(r.startswith("This turn is by") and owner not in r
+                   for checks in fake.must_not for r in checks)
+
+
+def test_brief_has_no_once_point():
+    from types import SimpleNamespace as NS
+    fake = FakeLLM(term_task=False)
+    planned = [{"id": "b1", "owner": "Speaker A", "window": "early", "says": "Point A.", "linked": [], "once": False},
+               {"id": "b2", "owner": "Speaker B", "window": "middle", "says": "Objection B.", "linked": [], "once": True}]
+    content = NS(research_problem="p", meeting_context="c", seed=NS(
+        benchmark_category="Disagreement", benchmark_task="t", explicit_instruction="i", ground_truth={}))
+    casting = NS(speakers=[NS(name=n, model_dump=lambda mode=None, n=n: {"name": n}) for n in ("Speaker A", "Speaker B")])
+    real = agent3.call_llm_json
+    agent3.call_llm_json = fake.json
+    try:
+        _, briefs, _ = agent3.prepare_private_briefs(content, casting, planned=planned)
+    finally:
+        agent3.call_llm_json = real
+    assert "Point A." in briefs["Speaker A"] and "Objection B." not in briefs["Speaker B"]
 
 
 def test_extra_cast_is_trimmed_not_fatal():

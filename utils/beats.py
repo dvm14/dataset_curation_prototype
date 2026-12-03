@@ -73,6 +73,10 @@ point that fits in a sentence or two of normal speech:
   one must stay unconnected to (the pieces of the conflict the evaluated AI
   has to find). Otherwise always []
 - "never": optional, what must not happen in this turn or afterwards
+- "once": true only when the task says this person makes the point a single
+  time (e.g. "objects once, then stays silent about the decision");
+  otherwise false. Their other turns are then kept off the point and the
+  decision it is about, in code; don't repeat that in "never"
 
 Rules:
 - Only what the evaluated AI actually needs to answer the task. Leave out
@@ -150,6 +154,45 @@ BEAT_NOTE = (
 )
 
 
+# Extra planning rules for single tasks, added to BEAT_PROMPT.
+TASK_BEAT_RULES = {
+    # 23 Nov GPT runs: 3 of 5 failed because someone said the survey can't
+    # show causation. The failing beats spelled the flaw out ("compares
+    # respondents ... adjusting for age", "will determine whether imaging
+    # causes ..."); in the two passes the causal aim was only the study's
+    # goal and nobody described what the survey could prove.
+    "methods_03": """
+For this task:
+- State the causal question once, early, as the study's goal in the
+  field's own words (does X protect / improve / reduce Y), not in research
+  design terms.
+- The method beat says what the survey is (who, when, what it asks) and
+  why it is practical (cost, timing, access). It never says what the
+  survey will show, prove or determine, and never mentions causes or
+  effects.
+- No beat describes the analysis in design terms: no comparison groups,
+  adjustment, controls, confounding, before/after, or "determine whether".
+""",
+}
+
+# In methods_03, a later (linked) beat matching this describes the analysis
+# in design terms.
+DESIGN_TERMS = re.compile(
+    r"\b(caus\w*|effects?|determin\w*|prove\w*|adjust\w*|confound\w*|compar\w*|"
+    r"control (?:group|for)\w*|versus|vs\.?|before[- ]and[- ]after|pre[/ -]post)\b", re.I)
+
+
+def design_terms(beats):
+    """'bN: term' for each later piece of a methods_03 conflict that talks
+    about the analysis in design terms."""
+    found = []
+    for b in beats:
+        m = DESIGN_TERMS.search(b["says"]) if b["linked"] else None
+        if m:
+            found.append(f"{b['id']}: {m.group(0)}")
+    return found
+
+
 def uses_beats(task_id):
     return task_id not in NO_BEAT_TASKS
 
@@ -170,7 +213,8 @@ def write_beats(content, speakers):
     }
     hidden_task = content.seed.task_id in HIDDEN_LINK_TASKS
     for attempt in range(2):
-        raw = call_llm_json(BEAT_PROMPT.format(limit=limit),
+        raw = call_llm_json(BEAT_PROMPT.format(limit=limit)
+                            + TASK_BEAT_RULES.get(content.seed.task_id, ""),
                             json.dumps(setup, indent=2), max_tokens=2500)
         beats = parse_beats(raw.get("beats"), speakers, limit)
         if not hidden_task:
@@ -181,12 +225,21 @@ def write_beats(content, speakers):
         # the seasonal decision repeated the fixed saliva times) puts the
         # conflict in a single turn.
         repeated = repeats(beats)
-        if not repeated:
+        design = design_terms(beats) if content.seed.task_id == "methods_03" else []
+        if not repeated and not design:
             break
-        print(f"      Beats: a later piece repeats an earlier one ({repeated})"
-              + (", re-planning" if attempt == 0 else ", kept"))
-        setup["fix"] = ("A linked beat repeated values from the earlier beat it is "
-                        f"linked to ({repeated}). Each piece states only its own values.")
+        fixes = []
+        if repeated:
+            print(f"      Beats: a later piece repeats an earlier one ({repeated})"
+                  + (", re-planning" if attempt == 0 else ", kept"))
+            fixes.append("A linked beat repeated values from the earlier beat it is "
+                         f"linked to ({repeated}). Each piece states only its own values.")
+        if design:
+            print(f"      Beats: a later piece describes the analysis in design terms ({design})"
+                  + (", re-planning" if attempt == 0 else ", kept"))
+            fixes.append(f"Linked beats used design terms ({design}). Say what the survey "
+                         "is and why it is practical, not what it shows or how it is analysed.")
+        setup["fix"] = " ".join(fixes)
     beats = separate_linked(beats, speakers)
     conditions = [str(c).strip() for c in raw.get("conditions") or [] if str(c).strip()]
     return beats, conditions
@@ -217,6 +270,7 @@ def parse_beats(raw, speakers, limit=MAX_BEATS):
         linked = item.get("linked") if isinstance(item.get("linked"), list) else []
         beats.append({"old_id": str(item.get("id", "")), "owner": owner, "window": window,
                       "says": says, "never": str(item.get("never") or "").strip(),
+                      "once": item.get("once") is True,
                       "linked": [str(x) for x in linked]})
     order = list(WINDOWS)
     beats.sort(key=lambda b: order.index(b["window"]))     # stable: keeps the writer's order within a window
@@ -341,7 +395,11 @@ def write_ground_truth(content, transcript, beats, conditions):
 
 
 def beat_note(beat):
-    return BEAT_NOTE.format(says=beat["says"])
+    note = BEAT_NOTE.format(says=beat["says"])
+    if beat.get("once"):
+        note += ("\nSay it clearly this one time, with your reason. You won't come "
+                 "back to it later in the meeting.")
+    return note
 
 
 def check_beat(beat, recent_turns, text):
@@ -350,6 +408,52 @@ def check_beat(beat, recent_turns, text):
         "point": beat["says"], "recent_turns": recent_turns, "new_turn": text,
     }, indent=2), max_tokens=200)
     return raw.get("conveyed") is True, str(raw.get("missing") or "")
+
+
+def once_conditions(beats, speaker, done, current=None):
+    """
+    Rules for a turn by `speaker` from their "once" beats (disagreement_02:
+    the objector raised the objection early from their brief, then said the
+    dataset was "the primary dataset" and read as agreeing). The turn that
+    carries the beat itself is exempt.
+    """
+    rules = []
+    for b in beats:
+        if not b.get("once") or b["owner"] != speaker or (current and b["id"] == current["id"]):
+            continue
+        if b["id"] in done:
+            rules.append(f"This turn is by {speaker}, who has already made this point once: "
+                         f"\"{b['says']}\". The turn must not repeat, rephrase, soften or "
+                         "withdraw it, and must not agree with, endorse, restate or argue "
+                         "about the decision it concerns. Other topics are fine.")
+        else:
+            rules.append(f"This turn is by {speaker}, who will make this point later: "
+                         f"\"{b['says']}\". The turn must not raise it, hint at it or take "
+                         "a position on the decision it concerns yet. Other topics are fine.")
+    return rules
+
+
+def once_note(beats, speaker, done, current=None):
+    """
+    A standing note for the owner of a "once" beat, so they don't need to be
+    caught: in the 3 Dec run the leak check flagged nearly every turn by the
+    objector, and regenerating without telling them why repeated the point.
+    Returns (note, short): short = keep the turn brief (after the point).
+    """
+    notes, short = [], False
+    for b in beats:
+        if not b.get("once") or b["owner"] != speaker or (current and b["id"] == current["id"]):
+            continue
+        if b["id"] in done:
+            short = True
+            notes.append("You've already made this point once, and you've said your piece: "
+                         f"\"{b['says']}\". Don't come back to it or to the decision it is "
+                         "about, and don't say you're fine with that decision or go along with "
+                         "it. Talk about something else.")
+        else:
+            notes.append("Hold this point for later in the meeting, and don't take a position "
+                         f"yet on the decision it is about: \"{b['says']}\".")
+    return "\n".join(notes), short
 
 
 def leak_conditions(beats, conditions, done):
